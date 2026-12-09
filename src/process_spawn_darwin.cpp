@@ -97,67 +97,8 @@ bool cloexec_pipe(int descriptors[2])
     return true;
 }
 
-// What the child reports through the error pipe when it cannot reach exec.
-// Everything the child runs before execve is async-signal-safe and touches
-// no memory the parent did not prepare, so a failing step is one of these.
-enum class Child_step : std::uint32_t
-{
-    SETSID = 1,
-    SIGNALS,
-    MOVE_ERROR_PIPE,
-    DUPLICATE_SOURCE,
-    PLACE_DESCRIPTOR,
-    CLOSE_UNLISTED,
-    CHDIR,
-    EXECVE,
-    CONTROLLING_TERMINAL,
-    PROCESS_GROUP,
-    FOREGROUND_TERMINAL,
-};
-
-const char* step_name(Child_step step)
-{
-    switch (step) {
-        case Child_step::SETSID:           return "setsid";
-        case Child_step::SIGNALS:          return "signal reset";
-        case Child_step::MOVE_ERROR_PIPE:  return "error pipe relocation";
-        case Child_step::DUPLICATE_SOURCE: return "descriptor duplication";
-        case Child_step::PLACE_DESCRIPTOR: return "dup2";
-        case Child_step::CLOSE_UNLISTED:   return "closing an unlisted descriptor";
-        case Child_step::CHDIR:            return "chdir";
-        case Child_step::EXECVE:           return "execve";
-        case Child_step::CONTROLLING_TERMINAL: return "controlling terminal";
-        case Child_step::PROCESS_GROUP:       return "process group";
-        case Child_step::FOREGROUND_TERMINAL: return "foreground terminal";
-        default:                           return "unknown step";
-    }
-}
-
-struct Child_failure
-{
-    std::uint32_t step  = 0;
-    std::int32_t  error = 0;
-};
-
-[[noreturn]] void fail_child(int error_fd, Child_step step, int error)
-{
-    Child_failure failure;
-    failure.step  = static_cast<std::uint32_t>(step);
-    failure.error = error;
-    const std::uint8_t* bytes = reinterpret_cast<const std::uint8_t*>(&failure);
-    std::size_t written = 0;
-    while (written < sizeof(failure)) {
-        const ssize_t count = write(error_fd, bytes + written, sizeof(failure) - written);
-        if (count < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            break;
-        }
-        written += static_cast<std::size_t>(count);
-    }
-    _exit(127);
-}
+using detail::Child_step;
+using detail::fail_child;
 
 // Everything below runs in the forked child: no allocation, no locale, no
 // stdio, only async-signal-safe calls on memory the parent prepared.
@@ -179,47 +120,9 @@ struct Child_failure
         fail_child(error_fd, Child_step::PROCESS_GROUP, errno);
     }
 
-    // The parent may ignore SIGPIPE and block SIGCHLD for its own purposes;
-    // the child gets the dispositions and mask a fresh process has.
-    for (int signal_number = 1; signal_number < NSIG; ++signal_number) {
-        if (signal_number == SIGKILL || signal_number == SIGSTOP) {
-            continue;
-        }
-        struct sigaction action{};
-        action.sa_handler = SIG_DFL;
-        sigemptyset(&action.sa_mask);
-        (void)sigaction(signal_number, &action, nullptr);
-    }
     sigset_t empty_mask;
-    sigemptyset(&empty_mask);
-    if (sigprocmask(SIG_SETMASK, &empty_mask, nullptr) != 0) {
-        fail_child(error_fd, Child_step::SIGNALS, errno);
-    }
-
-    // Move the error pipe above every target so no dup2 can land on it.
-    const int relocated_error_fd = fcntl(error_fd, F_DUPFD_CLOEXEC, highest_target + 1);
-    if (relocated_error_fd < 0) {
-        fail_child(error_fd, Child_step::MOVE_ERROR_PIPE, errno);
-    }
-    close(error_fd);
-    error_fd = relocated_error_fd;
-
-    // Two phases so a map such as {4 -> 3, 3 -> 4} cannot clobber a source
-    // before it is copied: every source goes to a fresh high descriptor
-    // first, then each high copy is placed at its target.
-    int high_copies[64];
-    for (std::size_t i = 0; i < count; ++i) {
-        high_copies[i] = fcntl(sources[i], F_DUPFD_CLOEXEC, highest_target + 1);
-        if (high_copies[i] < 0) {
-            fail_child(error_fd, Child_step::DUPLICATE_SOURCE, errno);
-        }
-    }
-    for (std::size_t i = 0; i < count; ++i) {
-        // dup2 onto the target clears close-on-exec, which is the intent.
-        if (dup2(high_copies[i], targets[i]) < 0) {
-            fail_child(error_fd, Child_step::PLACE_DESCRIPTOR, errno);
-        }
-    }
+    detail::reset_child_signals(error_fd, empty_mask);
+    error_fd = detail::map_child_descriptors(sources, targets, count, highest_target, error_fd);
 
     // Close every non-target descriptor so the child's table after exec is
     // exactly the inherited map. The error receipt alone survives until exec.
@@ -429,7 +332,7 @@ Spawn_result spawn(const Spawn_request& in_request)
         return result;
     }
 
-    Child_failure failure;
+    detail::child_failure_t failure;
     std::uint8_t* bytes  = reinterpret_cast<std::uint8_t*>(&failure);
     std::size_t   filled = 0;
     bool pipe_complete = false;
@@ -477,7 +380,7 @@ Spawn_result spawn(const Spawn_request& in_request)
             pid, birth_token, waited == pid ? k_invalid_handle : observer, true, waited == pid, status};
         if (waited == pid) close_native_handle(observer);
         if (filled == sizeof(failure)) {
-            result.error = std::string("spawn: ") + step_name(static_cast<Child_step>(failure.step)) +
+            result.error = std::string("spawn: ") + detail::child_step_name(static_cast<Child_step>(failure.step)) +
                 " failed in the child: " + std::strerror(failure.error);
         }
         else {
