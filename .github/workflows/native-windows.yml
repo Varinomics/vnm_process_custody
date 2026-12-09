@@ -26,6 +26,30 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
 
+      - name: Install required MSVC 14.51 component
+        shell: pwsh
+        run: |
+          $installer = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer'
+          $vswhere = Join-Path $installer 'vswhere.exe'
+          $installation = & $vswhere -latest -products * -version '[18.0,19.0)' `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $installation) { throw 'Visual Studio 2026 with x64 C++ tools was not found.' }
+
+          # Hosted images can advance their default MSVC. Add the required version
+          # to the existing installation before initializing its developer environment.
+          $toolset = Join-Path $installation 'VC/Tools/MSVC/14.51.*/bin/Hostx64/x64/cl.exe'
+          if (-not (Test-Path -Path $toolset -PathType Leaf)) {
+            $arguments = @('modify', '--installPath', ('"{0}"' -f $installation),
+              '--channelId', 'VisualStudio.18.Release', '--quiet', '--norestart',
+              '--add', 'Microsoft.VisualStudio.Component.VC.14.51.x86.x64')
+            Write-Host 'Installing the Microsoft MSVC 14.51 x64/x86 component.'
+            $setup = Start-Process -FilePath (Join-Path $installer 'setup.exe') -ArgumentList $arguments `
+              -WorkingDirectory $env:RUNNER_TEMP -WindowStyle Hidden -Wait -PassThru
+            if ($setup.ExitCode -notin @(0, 3010)) {
+              throw "MSVC 14.51 component installation failed with exit code $($setup.ExitCode)."
+            }
+          }
+
       - name: Set up Visual Studio 2026
         uses: ilammy/msvc-dev-cmd@v1
         with:
