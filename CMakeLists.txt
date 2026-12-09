@@ -33,6 +33,18 @@ if(WIN32 AND VNM_PROCESS_CUSTODY_BUILD_TESTS)
         COMMAND ${CMAKE_COMMAND} "-DPROGRAM=$<TARGET_FILE:vnm_process_custody_spawn_tests>"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/long_executable_win.cmake")
     set_tests_properties(vnm_process_custody_long_executable PROPERTIES TIMEOUT 30)
+    add_executable(vnm_process_custody_reader_tests tests/process_reader_win_tests.cpp)
+    target_link_libraries(vnm_process_custody_reader_tests PRIVATE vnm_process_custody)
+    target_compile_definitions(vnm_process_custody_reader_tests PRIVATE
+        NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+    set_target_properties(vnm_process_custody_reader_tests PROPERTIES
+        AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+    foreach(reader_case IN ITEMS pipe_reads stream_reads pipe_error stream_error
+            pipe_close stream_close pipe_destruction stream_destruction borrowed_handle)
+        add_test(NAME vnm_process_custody_reader_${reader_case}
+            COMMAND vnm_process_custody_reader_tests ${reader_case})
+        set_tests_properties(vnm_process_custody_reader_${reader_case} PROPERTIES TIMEOUT 30)
+    endforeach()
 endif()
 if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin)$")
     list(APPEND _native_sources src/process_pipe_posix.cpp src/process_stream_posix.cpp
