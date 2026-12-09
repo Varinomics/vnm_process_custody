@@ -26,7 +26,7 @@ struct Prepared_spawn
 
 bool prepare_spawn(const Spawn_request& request, Prepared_spawn& prepared, std::string& error);
 
-// Private receipt from a forked child to the parent that created it.
+// The error pipe carries only a step and errno: formatting belongs to the parent.
 enum class Child_step : std::uint32_t
 {
     SETSID = 1,
@@ -35,12 +35,16 @@ enum class Child_step : std::uint32_t
     DUPLICATE_SOURCE,
     PLACE_DESCRIPTOR,
     CLOSE_UNLISTED,
+#if defined(__linux__)
     CLOSE_RANGE,
+#endif
     CHDIR,
     EXECVE,
     CONTROLLING_TERMINAL,
+#if defined(__APPLE__)
     PROCESS_GROUP,
     FOREGROUND_TERMINAL,
+#endif
 };
 
 struct child_failure_t
@@ -49,21 +53,17 @@ struct child_failure_t
     std::int32_t  error = 0;
 };
 
-const char* child_step_name(Child_step in_step);
+const char* child_step_name(Child_step step);
 
-// Called after fork: only async-signal-safe operations and stack storage.
-[[noreturn]] void fail_child(int in_error_fd, Child_step in_step, int in_error);
-void reset_child_signals(int in_error_fd, sigset_t& out_empty_mask);
-int remap_child_descriptors(
-    const int*  in_sources,
-    const int*  in_targets,
-    std::size_t in_count,
-    int         in_highest_target,
-    int         in_error_fd);
-void close_unlisted_child_descriptors(
-    const int*  in_targets,
-    std::size_t in_count,
-    int         in_highest_target,
-    int         in_error_fd);
+// These run after fork and must use only async-signal-safe calls and stack storage.
+[[noreturn]] void fail_child(int error_fd, Child_step step, int error);
+void reset_child_signals(int error_fd, sigset_t& empty_mask);
+// Uses prepare_spawn's validated map and returns the relocated error pipe.
+int map_child_descriptors(
+    const int*  sources,
+    const int*  targets,
+    std::size_t count,
+    int         highest_target,
+    int         error_fd);
 
 } // namespace vnm::process_custody::detail

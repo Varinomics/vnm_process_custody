@@ -74,34 +74,38 @@ bool prepare_spawn(const Spawn_request& request, Prepared_spawn& prepared, std::
     return true;
 }
 
-const char* child_step_name(Child_step in_step)
+const char* child_step_name(Child_step step)
 {
-    switch (in_step) {
+    switch (step) {
         case Child_step::SETSID:               return "setsid";
         case Child_step::SIGNALS:              return "signal reset";
         case Child_step::MOVE_ERROR_PIPE:      return "error pipe relocation";
         case Child_step::DUPLICATE_SOURCE:     return "descriptor duplication";
         case Child_step::PLACE_DESCRIPTOR:     return "dup2";
         case Child_step::CLOSE_UNLISTED:       return "closing an unlisted descriptor";
+#if defined(__linux__)
         case Child_step::CLOSE_RANGE:          return "close_range";
+#endif
         case Child_step::CHDIR:                return "chdir";
         case Child_step::EXECVE:               return "execve";
         case Child_step::CONTROLLING_TERMINAL: return "controlling terminal";
+#if defined(__APPLE__)
         case Child_step::PROCESS_GROUP:        return "process group";
         case Child_step::FOREGROUND_TERMINAL:  return "foreground terminal";
-        default:                               return "unknown step";
+#endif
+        default:                              return "unknown step";
     }
 }
 
-[[noreturn]] void fail_child(int in_error_fd, Child_step in_step, int in_error)
+[[noreturn]] void fail_child(int error_fd, Child_step step, int error)
 {
     child_failure_t failure;
-    failure.step  = static_cast<std::uint32_t>(in_step);
-    failure.error = in_error;
+    failure.step  = static_cast<std::uint32_t>(step);
+    failure.error = error;
     const std::uint8_t* bytes = reinterpret_cast<const std::uint8_t*>(&failure);
     std::size_t written = 0;
     while (written < sizeof(failure)) {
-        const ssize_t count = write(in_error_fd, bytes + written, sizeof(failure) - written);
+        const ssize_t count = write(error_fd, bytes + written, sizeof(failure) - written);
         if (count < 0) {
             if (errno == EINTR) {
                 continue;
@@ -113,7 +117,7 @@ const char* child_step_name(Child_step in_step)
     _exit(127);
 }
 
-void reset_child_signals(int in_error_fd, sigset_t& out_empty_mask)
+void reset_child_signals(int error_fd, sigset_t& empty_mask)
 {
     // The parent may ignore SIGPIPE and block SIGCHLD for its own purposes;
     // the child gets the dispositions and mask a fresh process has.
@@ -126,62 +130,44 @@ void reset_child_signals(int in_error_fd, sigset_t& out_empty_mask)
         sigemptyset(&action.sa_mask);
         (void)sigaction(signal_number, &action, nullptr);
     }
-    sigemptyset(&out_empty_mask);
-    if (sigprocmask(SIG_SETMASK, &out_empty_mask, nullptr) != 0) {
-        fail_child(in_error_fd, Child_step::SIGNALS, errno);
+    sigemptyset(&empty_mask);
+    if (sigprocmask(SIG_SETMASK, &empty_mask, nullptr) != 0) {
+        fail_child(error_fd, Child_step::SIGNALS, errno);
     }
 }
 
-int remap_child_descriptors(
-    const int*  in_sources,
-    const int*  in_targets,
-    std::size_t in_count,
-    int         in_highest_target,
-    int         in_error_fd)
+int map_child_descriptors(
+    const int*  sources,
+    const int*  targets,
+    std::size_t count,
+    int         highest_target,
+    int         error_fd)
 {
     // Move the error pipe above every target so no dup2 can land on it.
-    const int error_fd = fcntl(in_error_fd, F_DUPFD_CLOEXEC, in_highest_target + 1);
-    if (error_fd < 0) {
-        fail_child(in_error_fd, Child_step::MOVE_ERROR_PIPE, errno);
+    const int relocated_error_fd = fcntl(error_fd, F_DUPFD_CLOEXEC, highest_target + 1);
+    if (relocated_error_fd < 0) {
+        fail_child(error_fd, Child_step::MOVE_ERROR_PIPE, errno);
     }
-    close(in_error_fd);
+    close(error_fd);
+    error_fd = relocated_error_fd;
 
-    // Copy every source above the target range before placing any target,
-    // so a map such as {4 -> 3, 3 -> 4} cannot clobber a source.
+    // Two phases so a map such as {4 -> 3, 3 -> 4} cannot clobber a source
+    // before it is copied: every source goes to a fresh high descriptor
+    // first, then each high copy is placed at its target.
     int high_copies[64];
-    for (std::size_t i = 0; i < in_count; ++i) {
-        high_copies[i] = fcntl(in_sources[i], F_DUPFD_CLOEXEC, in_highest_target + 1);
+    for (std::size_t i = 0; i < count; ++i) {
+        high_copies[i] = fcntl(sources[i], F_DUPFD_CLOEXEC, highest_target + 1);
         if (high_copies[i] < 0) {
             fail_child(error_fd, Child_step::DUPLICATE_SOURCE, errno);
         }
     }
-    for (std::size_t i = 0; i < in_count; ++i) {
+    for (std::size_t i = 0; i < count; ++i) {
         // dup2 onto the target clears close-on-exec, which is the intent.
-        if (dup2(high_copies[i], in_targets[i]) < 0) {
+        if (dup2(high_copies[i], targets[i]) < 0) {
             fail_child(error_fd, Child_step::PLACE_DESCRIPTOR, errno);
         }
     }
     return error_fd;
-}
-
-void close_unlisted_child_descriptors(
-    const int*  in_targets,
-    std::size_t in_count,
-    int         in_highest_target,
-    int         in_error_fd)
-{
-    for (int fd = 0; fd <= in_highest_target; ++fd) {
-        bool is_target = false;
-        for (std::size_t i = 0; i < in_count; ++i) {
-            if (in_targets[i] == fd) {
-                is_target = true;
-                break;
-            }
-        }
-        if (!is_target && close(fd) != 0 && errno != EBADF) {
-            fail_child(in_error_fd, Child_step::CLOSE_UNLISTED, errno);
-        }
-    }
 }
 
 } // namespace detail

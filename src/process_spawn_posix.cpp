@@ -61,7 +61,7 @@ using detail::fail_child;
 
     sigset_t empty_mask;
     detail::reset_child_signals(error_fd, empty_mask);
-    error_fd = detail::remap_child_descriptors(sources, targets, count, highest_target, error_fd);
+    error_fd = detail::map_child_descriptors(sources, targets, count, highest_target, error_fd);
 
     // Descriptors within the target range that are not targets are closed
     // outright; everything above is marked close-on-exec (the high copies and
@@ -70,7 +70,18 @@ using detail::fail_child;
     if (request.controlling_terminal && ioctl(STDIN_FILENO, TIOCSCTTY, 0) != 0) {
         fail_child(error_fd, Child_step::CONTROLLING_TERMINAL, errno);
     }
-    detail::close_unlisted_child_descriptors(targets, count, highest_target, error_fd);
+    for (int fd = 0; fd <= highest_target; ++fd) {
+        bool is_target = false;
+        for (std::size_t i = 0; i < count; ++i) {
+            if (targets[i] == fd) {
+                is_target = true;
+                break;
+            }
+        }
+        if (!is_target && close(fd) != 0 && errno != EBADF) {
+            fail_child(error_fd, Child_step::CLOSE_UNLISTED, errno);
+        }
+    }
     if (close_range(static_cast<unsigned int>(highest_target + 1), ~0U, CLOSE_RANGE_CLOEXEC) != 0) {
         fail_child(error_fd, Child_step::CLOSE_RANGE, errno);
     }
@@ -210,8 +221,7 @@ Spawn_result spawn(const Spawn_request& in_request)
             close(pidfd);
         }
         if (filled == sizeof(failure)) {
-            result.error = std::string("spawn: ") +
-                detail::child_step_name(static_cast<Child_step>(failure.step)) +
+            result.error = std::string("spawn: ") + detail::child_step_name(static_cast<Child_step>(failure.step)) +
                 " failed in the child: " + std::strerror(failure.error);
         }
         else {

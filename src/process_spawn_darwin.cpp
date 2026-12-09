@@ -122,7 +122,7 @@ using detail::fail_child;
 
     sigset_t empty_mask;
     detail::reset_child_signals(error_fd, empty_mask);
-    error_fd = detail::remap_child_descriptors(sources, targets, count, highest_target, error_fd);
+    error_fd = detail::map_child_descriptors(sources, targets, count, highest_target, error_fd);
 
     // Close every non-target descriptor so the child's table after exec is
     // exactly the inherited map. The error receipt alone survives until exec.
@@ -143,7 +143,18 @@ using detail::fail_child;
             fail_child(error_fd, Child_step::FOREGROUND_TERMINAL, errno);
         }
     }
-    detail::close_unlisted_child_descriptors(targets, count, highest_target, error_fd);
+    for (int fd = 0; fd <= highest_target; ++fd) {
+        bool is_target = false;
+        for (std::size_t i = 0; i < count; ++i) {
+            if (targets[i] == fd) {
+                is_target = true;
+                break;
+            }
+        }
+        if (!is_target && close(fd) != 0 && errno != EBADF) {
+            fail_child(error_fd, Child_step::CLOSE_UNLISTED, errno);
+        }
+    }
     for (int fd = highest_target + 1; fd < descriptor_limit; ++fd) {
         if (fd != error_fd) {
             (void)close(fd);
@@ -369,8 +380,7 @@ Spawn_result spawn(const Spawn_request& in_request)
             pid, birth_token, waited == pid ? k_invalid_handle : observer, true, waited == pid, status};
         if (waited == pid) close_native_handle(observer);
         if (filled == sizeof(failure)) {
-            result.error = std::string("spawn: ") +
-                detail::child_step_name(static_cast<Child_step>(failure.step)) +
+            result.error = std::string("spawn: ") + detail::child_step_name(static_cast<Child_step>(failure.step)) +
                 " failed in the child: " + std::strerror(failure.error);
         }
         else {
