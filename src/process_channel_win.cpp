@@ -1,6 +1,7 @@
 #include <vnm_process_custody/process_channel.h>
 
 #include <vnm_process_custody/process_clock.h>
+#include "process_reader_win.h"
 #include "process_writer_win.h"
 
 #include <windows.h>
@@ -581,73 +582,15 @@ Receive_result Duplex_channel::receive(std::uint8_t* out_buffer, std::size_t in_
 
 struct Stream_channel::Impl
 {
-    HANDLE                    handle       = nullptr;
-    HANDLE                    read_event   = nullptr;
-    OVERLAPPED                read_overlapped{};
-    std::vector<std::uint8_t> read_buffer;
-    std::size_t               ready_bytes  = 0;
-    std::size_t               consumed     = 0;
-    bool                      read_pending = false;
+    explicit Impl(Native_handle in_handle = nullptr)
+    :
+        reader(in_handle)
+    {
+        writer.handle = in_handle;
+    }
+
+    detail::Overlapped_reader reader;
     detail::Overlapped_writer writer;
-    bool                      closed       = false;
-    int                       error        = 0;
-
-    void start_read()
-    {
-        if (read_pending || closed || error != 0 || ready_bytes > consumed) {
-            return;
-        }
-        ResetEvent(read_event);
-        std::memset(&read_overlapped, 0, sizeof(read_overlapped));
-        read_overlapped.hEvent = read_event;
-        DWORD transferred = 0;
-        if (ReadFile(handle, read_buffer.data(), static_cast<DWORD>(read_buffer.size()), &transferred, &read_overlapped)) {
-            ready_bytes = transferred;
-            consumed    = 0;
-            closed      = transferred == 0;
-            SetEvent(read_event);
-            return;
-        }
-        const DWORD code = GetLastError();
-        if (code == ERROR_IO_PENDING) {
-            read_pending = true;
-            return;
-        }
-        if (code == ERROR_BROKEN_PIPE || code == ERROR_HANDLE_EOF) {
-            closed = true;
-        }
-        else {
-            error = static_cast<int>(code);
-        }
-        SetEvent(read_event);
-    }
-
-    void collect_read()
-    {
-        if (!read_pending) {
-            return;
-        }
-        DWORD transferred = 0;
-        if (GetOverlappedResult(handle, &read_overlapped, &transferred, FALSE)) {
-            read_pending = false;
-            ready_bytes  = transferred;
-            consumed     = 0;
-            closed       = transferred == 0;
-            return;
-        }
-        const DWORD code = GetLastError();
-        if (code == ERROR_IO_INCOMPLETE) {
-            return;
-        }
-        read_pending = false;
-        if (code == ERROR_BROKEN_PIPE || code == ERROR_HANDLE_EOF) {
-            closed = true;
-        }
-        else {
-            error = static_cast<int>(code);
-        }
-    }
-
 };
 
 Stream_channel::Stream_channel()
@@ -657,11 +600,8 @@ Stream_channel::Stream_channel()
 
 Stream_channel::Stream_channel(Native_handle in_end)
 :
-    m_impl(std::make_unique<Impl>())
-{
-    m_impl->handle = in_end;
-    m_impl->writer.handle = in_end;
-}
+    m_impl(std::make_unique<Impl>(in_end))
+{}
 
 Stream_channel::~Stream_channel() { close(); }
 
@@ -694,76 +634,29 @@ bool Stream_channel::create_pair(Stream_channel* out_first, Stream_channel* out_
     return true;
 }
 
-bool          Stream_channel::valid()    const { return m_impl->handle != nullptr; }
-Native_handle Stream_channel::native()   const { return m_impl->handle; }
-Native_handle Stream_channel::waitable() const { return m_impl->read_event; }
+bool          Stream_channel::valid()    const { return m_impl->reader.native() != nullptr; }
+Native_handle Stream_channel::native()   const { return m_impl->reader.native(); }
+Native_handle Stream_channel::waitable() const { return m_impl->reader.waitable(); }
 Native_handle Stream_channel::write_waitable() const { return m_impl->writer.waitable(); }
 
 void Stream_channel::close()
 {
-    if (m_impl->handle) {
-        if (m_impl->read_pending) {
-            CancelIoEx(m_impl->handle, &m_impl->read_overlapped);
-            DWORD transferred = 0;
-            GetOverlappedResult(m_impl->handle, &m_impl->read_overlapped, &transferred, TRUE);
-            m_impl->read_pending = false;
-        }
-        m_impl->writer.close();
-        m_impl->handle = nullptr;
-    }
-    if (m_impl->read_event) {
-        CloseHandle(m_impl->read_event);
-        m_impl->read_event = nullptr;
-    }
+    m_impl->reader.close();
+    m_impl->writer.close();
 }
 
 bool Stream_channel::prepare_for_owner(std::string* out_error)
 {
-    m_impl->read_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!m_impl->read_event) {
-        *out_error = last_error_text("CreateEventW");
+    if (!m_impl->reader.prepare(out_error) || !m_impl->writer.prepare(out_error)) {
         return false;
     }
-    if (!m_impl->writer.prepare(out_error)) {
-        return false;
-    }
-    m_impl->read_buffer.resize(65536);
-    m_impl->start_read();
+    m_impl->reader.start_read();
     return true;
 }
 
 Io_result Stream_channel::read(std::uint8_t* out_buffer, std::size_t in_capacity)
 {
-    Impl& impl = *m_impl;
-    impl.collect_read();
-    Io_result result;
-    if (impl.ready_bytes > impl.consumed) {
-        const std::size_t count = std::min(in_capacity, impl.ready_bytes - impl.consumed);
-        std::memcpy(out_buffer, impl.read_buffer.data() + impl.consumed, count);
-        impl.consumed += count;
-        result.status  = Io_status::TRANSFERRED;
-        result.bytes   = count;
-        if (impl.consumed == impl.ready_bytes) {
-            impl.ready_bytes = 0;
-            impl.consumed    = 0;
-            impl.start_read();
-        }
-        return result;
-    }
-    if (impl.closed) {
-        result.status = Io_status::CLOSED;
-        return result;
-    }
-    if (impl.error != 0) {
-        result.error = impl.error;
-        return result;
-    }
-    impl.start_read();
-    if (impl.ready_bytes > impl.consumed || impl.closed || impl.error != 0) {
-        return read(out_buffer, in_capacity);
-    }
-    result.status = Io_status::WOULD_BLOCK;
-    return result;
+    return m_impl->reader.read(out_buffer, in_capacity);
 }
 
 Write_submission_result Stream_channel::begin_write(const std::uint8_t* in_data, std::size_t in_size)

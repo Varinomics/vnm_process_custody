@@ -1,10 +1,10 @@
 #include <vnm_process_custody/process_pipe.h>
 
+#include "process_reader_win.h"
 #include "process_writer_win.h"
 
 #include <windows.h>
 
-#include <cstring>
 #include <vector>
 
 namespace vnm::process_custody {
@@ -34,145 +34,6 @@ std::string last_error_text(const char* in_call)
 {
     return std::string(in_call) + " failed: error " + std::to_string(GetLastError());
 }
-
-// Overlapped read-ahead: one pending ReadFile at a time into `buffer`; the
-// event is what wait_ready() observes.
-struct Overlapped_reader
-{
-    HANDLE                    handle  = nullptr;
-    HANDLE                    event   = nullptr;
-    OVERLAPPED                overlapped{};
-    std::vector<std::uint8_t> buffer;
-    std::size_t               ready_bytes = 0;   // completed bytes not yet handed out
-    std::size_t               consumed    = 0;
-    bool                      pending     = false;
-    bool                      closed      = false;
-    int                       error       = 0;
-
-    bool prepare(std::string* out_error)
-    {
-        event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (!event) {
-            *out_error = last_error_text("CreateEventW");
-            return false;
-        }
-        buffer.resize(65536);
-        return true;
-    }
-
-    void start_read()
-    {
-        if (pending || closed || ready_bytes > consumed) {
-            return;
-        }
-        ResetEvent(event);
-        std::memset(&overlapped, 0, sizeof(overlapped));
-        overlapped.hEvent = event;
-        DWORD transferred = 0;
-        if (ReadFile(handle, buffer.data(), static_cast<DWORD>(buffer.size()), &transferred, &overlapped)) {
-            ready_bytes = transferred;
-            consumed    = 0;
-            if (transferred == 0) {
-                closed = true;
-            }
-            SetEvent(event);
-            return;
-        }
-        const DWORD code = GetLastError();
-        if (code == ERROR_IO_PENDING) {
-            pending = true;
-            return;
-        }
-        if (code == ERROR_BROKEN_PIPE || code == ERROR_HANDLE_EOF) {
-            closed = true;
-        }
-        else {
-            error = static_cast<int>(code);
-        }
-        SetEvent(event);
-    }
-
-    // Collects a completed read without blocking.
-    void collect()
-    {
-        if (!pending) {
-            return;
-        }
-        DWORD transferred = 0;
-        if (GetOverlappedResult(handle, &overlapped, &transferred, FALSE)) {
-            pending     = false;
-            ready_bytes = transferred;
-            consumed    = 0;
-            if (transferred == 0) {
-                closed = true;
-            }
-            return;
-        }
-        const DWORD code = GetLastError();
-        if (code == ERROR_IO_INCOMPLETE) {
-            return;
-        }
-        pending = false;
-        if (code == ERROR_BROKEN_PIPE || code == ERROR_HANDLE_EOF) {
-            closed = true;
-        }
-        else {
-            error = static_cast<int>(code);
-        }
-    }
-
-    Io_result read(std::uint8_t* out_buffer, std::size_t in_capacity)
-    {
-        collect();
-        Io_result result;
-        if (ready_bytes > consumed) {
-            const std::size_t count = std::min(in_capacity, ready_bytes - consumed);
-            std::memcpy(out_buffer, buffer.data() + consumed, count);
-            consumed     += count;
-            result.status = Io_status::TRANSFERRED;
-            result.bytes  = count;
-            if (consumed == ready_bytes) {
-                ready_bytes = 0;
-                consumed    = 0;
-                start_read();
-            }
-            return result;
-        }
-        if (closed) {
-            result.status = Io_status::CLOSED;
-            return result;
-        }
-        if (error != 0) {
-            result.status = Io_status::FAILED;
-            result.error  = error;
-            return result;
-        }
-        start_read();
-        if (ready_bytes > consumed || closed || error != 0) {
-            return read(out_buffer, in_capacity);
-        }
-        result.status = Io_status::WOULD_BLOCK;
-        return result;
-    }
-
-    void close()
-    {
-        if (handle) {
-            if (pending) {
-                CancelIoEx(handle, &overlapped);
-                DWORD transferred = 0;
-                GetOverlappedResult(handle, &overlapped, &transferred, TRUE);
-                pending = false;
-            }
-            CloseHandle(handle);
-            handle = nullptr;
-        }
-        if (event) {
-            CloseHandle(event);
-            event = nullptr;
-        }
-    }
-};
 
 } // namespace
 
@@ -215,8 +76,12 @@ bool parse_native_handle_argument(const std::string& in_text, Native_handle* out
 
 struct Readable_pipe::Impl
 {
-    Overlapped_reader reader;
-    bool              prepared = false;
+    explicit Impl(Native_handle in_handle = nullptr)
+    :
+        reader(in_handle)
+    {}
+
+    detail::Overlapped_reader reader;
 };
 
 Readable_pipe::Readable_pipe()
@@ -226,10 +91,8 @@ Readable_pipe::Readable_pipe()
 
 Readable_pipe::Readable_pipe(Native_handle in_handle)
 :
-    m_impl(std::make_unique<Impl>())
-{
-    m_impl->reader.handle = in_handle;
-}
+    m_impl(std::make_unique<Impl>(in_handle))
+{}
 
 Readable_pipe::~Readable_pipe() { close(); }
 
@@ -250,18 +113,24 @@ Readable_pipe& Readable_pipe::operator=(Readable_pipe&& other) noexcept
     return *this;
 }
 
-bool          Readable_pipe::valid()    const { return m_impl->reader.handle != nullptr; }
-Native_handle Readable_pipe::native()   const { return m_impl->reader.handle; }
-Native_handle Readable_pipe::waitable() const { return m_impl->reader.event; }
+bool          Readable_pipe::valid()    const { return m_impl->reader.native() != nullptr; }
+Native_handle Readable_pipe::native()   const { return m_impl->reader.native(); }
+Native_handle Readable_pipe::waitable() const { return m_impl->reader.waitable(); }
 
-void Readable_pipe::close() { m_impl->reader.close(); }
+void Readable_pipe::close()
+{
+    const HANDLE handle = m_impl->reader.native();
+    m_impl->reader.close();
+    if (handle) {
+        CloseHandle(handle);
+    }
+}
 
 bool Readable_pipe::prepare_for_owner(std::string* out_error)
 {
     if (!m_impl->reader.prepare(out_error)) {
         return false;
     }
-    m_impl->prepared = true;
     m_impl->reader.start_read();
     return true;
 }
