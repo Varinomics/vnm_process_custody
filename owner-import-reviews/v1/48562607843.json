@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "id": "owner-import-48562607843",
+  "kind": "owner-import-review",
+  "repository_id": 1432890346,
+  "owner_id": 279548135,
+  "pull_request": 6,
+  "head_sha": "9f15fe637e86f78c28e67014ffb18b6a8a0ed60b",
+  "provenance_paths": [
+    "THIRD_PARTY/contributions/framework-msvc-provisioning.md"
+  ],
+  "source_repositories": [
+    "Varinomics/vnm_framework"
+  ],
+  "licence_blob_sha": "71864b30ad81160895ff3ff1a7c6271e4f525b34",
+  "github_id": 20025756,
+  "login": "imakris",
+  "label": "Authorize Varinomics import",
+  "assent_text": "I authorize publishing this Varinomics-owned material under this repository's license.",
+  "event": {
+    "name": "pull_request_target",
+    "action": "labeled",
+    "actor_id": 20025756,
+    "run_id": "48562607843",
+    "run_attempt": "1",
+    "workflow_ref": "Varinomics/vnm_process_custody/.github/workflows/contribution-coverage.yml@refs/heads/master"
+  }
+}
