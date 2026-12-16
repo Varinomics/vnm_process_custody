@@ -1,5 +1,7 @@
 #include <vnm_process_custody/process_channel.h>
 
+#include "process_channel_length.h"
+
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -15,7 +17,10 @@
 namespace vnm::process_custody {
 namespace {
 
-constexpr std::size_t k_prefix_bytes = 4;
+using detail::decode_length;
+using detail::encode_length;
+using detail::k_length_prefix_bytes;
+
 constexpr std::size_t k_max_descriptors = 64;
 // XNU bounds the expanded control message to MCLBYTES and reserves at most
 // UIPC_MAX_CMSG_FD (512) descriptors. Receive that whole native envelope:
@@ -114,7 +119,7 @@ struct Duplex_channel::Impl
     bool retired = false;
     std::size_t active_operations = 0;
     std::size_t max_message_bytes = 0;
-    std::array<std::uint8_t, k_prefix_bytes> prefix{};
+    std::array<std::uint8_t, k_length_prefix_bytes> prefix{};
     std::size_t prefix_received = 0;
     std::vector<std::uint8_t> payload;
     std::size_t payload_received = 0;
@@ -312,12 +317,10 @@ Io_status Duplex_channel::send_descriptors_until(
         }
         return Io_status::FAILED;
     }
-    std::vector<std::uint8_t> record(k_prefix_bytes + in_size);
-    for (std::size_t index = 0; index != k_prefix_bytes; ++index) {
-        record[index] = (std::uint8_t)(in_size >> (24 - 8 * index));
-    }
+    std::vector<std::uint8_t> record(k_length_prefix_bytes + in_size);
+    encode_length(in_size, record.data());
     if (in_size != 0) {
-        std::memcpy(record.data() + k_prefix_bytes, in_payload, in_size);
+        std::memcpy(record.data() + k_length_prefix_bytes, in_payload, in_size);
     }
     std::size_t sent = 0;
     while (sent != record.size()) {
@@ -378,7 +381,7 @@ Receive_result Duplex_channel::receive(std::uint8_t* out_buffer, std::size_t in_
     const auto deadline = in_timeout_ms < 0 ? Clock::time_point::max() :
         Clock::now() + std::chrono::milliseconds(in_timeout_ms);
     while (true) {
-        const bool reading_prefix = m_impl->prefix_received < k_prefix_bytes;
+        const bool reading_prefix = m_impl->prefix_received < k_length_prefix_bytes;
         if (!reading_prefix && m_impl->payload.size() > in_capacity) {
             result.status = Receive_status::OVERSIZE;
             close();
@@ -410,7 +413,7 @@ Receive_result Duplex_channel::receive(std::uint8_t* out_buffer, std::size_t in_
         iovec part{};
         part.iov_base = reading_prefix ? m_impl->prefix.data() + m_impl->prefix_received :
             m_impl->payload.data() + m_impl->payload_received;
-        part.iov_len = reading_prefix ? k_prefix_bytes - m_impl->prefix_received :
+        part.iov_len = reading_prefix ? k_length_prefix_bytes - m_impl->prefix_received :
             m_impl->payload.size() - m_impl->payload_received;
         alignas(cmsghdr) std::uint8_t control[CMSG_SPACE(sizeof(int) * k_native_max_descriptors)]{};
         msghdr message{};
@@ -437,11 +440,8 @@ Receive_result Duplex_channel::receive(std::uint8_t* out_buffer, std::size_t in_
         }
         if (reading_prefix) {
             m_impl->prefix_received += (std::size_t)count;
-            if (m_impl->prefix_received == k_prefix_bytes) {
-                std::uint32_t length = 0;
-                for (const auto byte : m_impl->prefix) {
-                    length = (length << 8) | byte;
-                }
+            if (m_impl->prefix_received == k_length_prefix_bytes) {
+                const std::uint32_t length = decode_length(m_impl->prefix.data());
                 if (length > m_impl->max_message_bytes || length > in_capacity) {
                     result.status = Receive_status::OVERSIZE;
                     close();
