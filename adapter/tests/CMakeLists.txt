@@ -12,6 +12,13 @@ if(NOT surface_target)
     set(surface_target vnm_terminal_surface::vnm_terminal_surface)
 endif()
 target_compile_definitions(${surface_target} PRIVATE VNM_TERMINAL_CAPTURE_TEST_HOOKS=1)
+# The surface keeps its PTY backend, and the I/O hook the exit-output fixture
+# installs, in the native backend target, so the definition must reach it too.
+get_target_property(native_backend_target vnm_terminal_surface::native_backend ALIASED_TARGET)
+if(NOT native_backend_target)
+    set(native_backend_target vnm_terminal_surface::native_backend)
+endif()
+target_compile_definitions(${native_backend_target} PRIVATE VNM_TERMINAL_CAPTURE_TEST_HOOKS=1)
 if(NOT VNM_PROCESS_CUSTODY_TERMINAL_SURFACE_SOURCE_DIR)
     get_target_property(VNM_PROCESS_CUSTODY_TERMINAL_SURFACE_SOURCE_DIR
         ${surface_target} SOURCE_DIR)
